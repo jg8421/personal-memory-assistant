@@ -3,9 +3,33 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { AmbientTranscription } from './ambient-transcription.mjs';
+import { audioPower } from './capture-power.mjs';
+import { ensureClosedPcmWav } from './audio-recovery.mjs';
 
 export function localDay(date = new Date()) {
   return `${date.getFullYear()}-${String(date.getMonth()+1).padStart(2,'0')}-${String(date.getDate()).padStart(2,'0')}`;
+}
+
+export function inQuietHours(config, date = new Date()) {
+  const rule = config.quietHours;
+  if (!rule?.enabled) return false;
+  const minutes = value => {
+    if (!/^\d{2}:\d{2}$/.test(value || '')) throw new Error('停录时间格式无效');
+    const [h,m] = value.split(':').map(Number);
+    if (h > 23 || m > 59) throw new Error('停录时间无效');
+    return h*60+m;
+  };
+  const start=minutes(rule.start), end=minutes(rule.end);
+  const parts=new Intl.DateTimeFormat('en-GB',{timeZone:rule.timeZone || 'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).formatToParts(date);
+  const current=Number(parts.find(p=>p.type==='hour').value)*60+Number(parts.find(p=>p.type==='minute').value);
+  return start===end || (start<end ? current>=start && current<end : current>=start || current<end);
+}
+
+export function selectAudioInput(config, devices) {
+  if(config.deviceId) return {device:config.device || 'Pinned microphone',input:config.deviceId};
+  if(devices.includes(config.device))return {device:config.device,input:config.device};
+  if(config.allowDeviceFallback===true && devices.length)return {device:devices[0],input:devices[0]};
+  throw new Error('Configured microphone is unavailable; automatic fallback is disabled');
 }
 
 export function audioArgs(config, outputPattern, manifest) {
@@ -22,7 +46,15 @@ export function audioArgs(config, outputPattern, manifest) {
 export function atomicJson(file, value) {
   const temp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(temp, JSON.stringify(value, null, 2)+'\n', 'utf8');
-  fs.renameSync(temp, file);
+  // Windows readers may briefly hold a handle without FILE_SHARE_DELETE.
+  // Retry the same atomic rename only; never change ACLs or use a partial write.
+  for (let attempt=0;;attempt++) {
+    try { fs.renameSync(temp, file); break; }
+    catch(error) {
+      if(process.platform!=='win32' || !['EPERM','EBUSY'].includes(error.code) || attempt>=9) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,50);
+    }
+  }
 }
 
 export function freeSpace(directory) {
@@ -31,8 +63,8 @@ export function freeSpace(directory) {
 }
 
 export class AmbientAudio {
-  constructor(home, {ownerAlive = () => true} = {}) {
-    this.home = home; this.ownerAlive = ownerAlive;
+  constructor(home, {ownerAlive = () => true, now = () => new Date()} = {}) {
+    this.home = home; this.ownerAlive = ownerAlive; this.now=now;
     this.configPath = path.join(home, 'ambient-audio.config.json');
     this.statePath = path.join(home, 'state', 'ambient-audio.json');
     this.pausePath = path.join(home, 'state', 'ambient-audio.paused');
@@ -44,7 +76,21 @@ export class AmbientAudio {
   }
   write(extra = {}) {
     Object.assign(this.state, extra, {checkedAt: new Date().toISOString()});
-    atomicJson(this.statePath, this.state);
+    try {
+      atomicJson(this.statePath, this.state);
+      this.stateWriteDeferred = false;
+    } catch (error) {
+      // A reader can hold the destination without FILE_SHARE_DELETE longer than
+      // the bounded retry. Keep the previous atomic snapshot and retry the latest
+      // in-memory state on the next progress/tick; do not crash live capture.
+      // Other errors, including explicit access denial, remain visible failures.
+      if (process.platform !== 'win32' || !['EPERM', 'EBUSY'].includes(error.code)) throw error;
+      if (!this.stateWriteDeferred) {
+        try { fs.appendFileSync(path.join(this.home, 'state', 'audio-supervisor-errors.log'),
+          new Date().toISOString() + ' State snapshot replacement deferred: ' + error.code + '\n'); } catch {}
+      }
+      this.stateWriteDeferred = true;
+    }
   }
   prepareDays() {
     for (let offset = 0; offset < 3; offset++) {
@@ -62,6 +108,7 @@ export class AmbientAudio {
     let previous;
     try {previous=JSON.parse(fs.readFileSync(this.statePath,'utf8'));} catch {return;}
     if (!previous.recorderPid || !previous.supervisorPid) return;
+    try {process.kill(previous.recorderPid,0);} catch(error) {if(error.code==='ESRCH')return;throw error;}
     // Only a receipt-backed child of the previous supervisor with our exact output path can be stopped.
     const script = '$p=Get-CimInstance Win32_Process -Filter ("ProcessId="+[int]$env:PM_AUDIO_OLD_PID); '+
       'if($p -and $p.ParentProcessId -eq [int]$env:PM_AUDIO_OLD_OWNER -and '+
@@ -115,7 +162,7 @@ export class AmbientAudio {
     const candidates=recent ? [recent,...pending.slice(0,-1)] : pending;
     let attempts=0;
     for(const file of candidates) {
-      if(this.closed || this.stopping)break;
+      if(this.closed || this.stopping || this.stopRequested || this.processingPaused)break;
       if(attempts>=4)break;
       if(this.config.transcription?.enabled) {
         const before=fs.statSync(file);
@@ -127,9 +174,11 @@ export class AmbientAudio {
         try {
           if(!this.transcriber)this.transcriber=new AmbientTranscription(this.home,this.config.transcription);
           this.write({transcriptionStatus:'transcribing',transcribingFile:file});
+          if(this.config.recoverInterruptedPcmWav===true)ensureClosedPcmWav(file,this.home);
+          const verifiedBefore=fs.statSync(file);
           const saved=await this.transcriber.transcribe(file);
           const after=fs.statSync(file);
-          if(before.size!==after.size||before.mtimeMs!==after.mtimeMs)throw new Error('音频仍在变化，暂不删除');
+          if(verifiedBefore.size!==after.size||verifiedBefore.mtimeMs!==after.mtimeMs)throw new Error('音频仍在变化，暂不删除');
           fs.unlinkSync(file);
           this.transcriptionFailures.delete(file);
           atomicJson(this.transcriptionRetryPath,{version:1,files:Object.fromEntries(this.transcriptionFailures)});
@@ -142,7 +191,7 @@ export class AmbientAudio {
             transcriptionWarning:this.transcriptionFailures.size ? '部分片段失败暂存，后续片段继续转写' : '',
             pendingAudioFiles:pending.filter(p=>fs.existsSync(p)).length});
         } catch(error) {
-          if(this.closed || this.stopping)return;
+          if(this.closed || this.stopping || this.stopRequested || this.processingPaused)return;
           const count=unchanged ? (Number(previous.attempts)||0)+1 : 1;
           this.transcriptionFailures.set(file,{size:before.size,mtimeMs:before.mtimeMs,attempts:count,
             retryAt:Date.now()+Math.min(3600000,60000*2**Math.min(count-1,6)),error:String(error.message).slice(0,1000)});
@@ -172,19 +221,19 @@ export class AmbientAudio {
   }
   launch() {
     this.prepareDays();
-    const devices = this.devices();
-    if (!devices.length) throw new Error('没有可用麦克风，等待重新连接');
+    const selected = selectAudioInput(this.config, this.config.deviceId ? [] : this.devices());
+    this.device = selected.device;
+    const inputDevice = selected.input;
     const preferred = this.config.device;
-    this.device = devices.includes(preferred) ? preferred : devices[0];
     this.session = crypto.randomBytes(4).toString('hex');
     const pattern = path.join(this.config.outputDir, '%Y-%m-%d', `%H-%M-%S-${this.session}.capture.wav`);
     const manifest = path.join(this.home, 'state', 'ambient-audio-segments.csv');
     this.buffer = ''; this.stderr = ''; this.lastProgress = Date.now(); this.lastOut = -1;
-    const child = spawn(this.config.ffmpegPath, audioArgs({...this.config, device:this.device}, pattern, manifest),
+    const child = spawn(this.config.ffmpegPath, audioArgs({...this.config, device:inputDevice}, pattern, manifest),
       {windowsHide:true, stdio:['pipe','pipe','pipe']});
     this.child = child;
     child.stdin.on('error', ()=>{});
-    this.write({status:'starting', recorderPid:child.pid, device:this.device,
+    this.write({status:'starting', recorderPid:child.pid, device:this.device, deviceId:this.config.deviceId || null,
       warning:this.device !== preferred ? '首选麦克风不可用，已切换到可用输入' : '',
       outputDir:this.config.outputDir, segmentSeconds:this.config.segmentSeconds || 600,
       session:this.session, lastError:'', currentFile:'', currentBytes:0});
@@ -233,12 +282,23 @@ export class AmbientAudio {
     if (this.closed || this.stopping || this.busy) return;
     this.busy = true;
     try {
+      if(this.stopRequested){await this.stop(this.stopRequested);return;}
       if (!this.ownerAlive()) { await this.stop(); return; }
       this.config = JSON.parse(fs.readFileSync(this.configPath,'utf8'));
       if (!this.orphanChecked) {this.recoverOrphan(); this.orphanChecked=true;}
-      const paused = this.config.enabled !== true || fs.existsSync(this.pausePath);
-      if (paused) {
-        await this.stop('paused');return;
+      // Explicit user Stop exits the supervisor. Automatic power/night pauses
+      // keep a lightweight policy watcher so a manual recording session can
+      // resume when its configured policy permits, without keeping models.
+      const manuallyPaused=this.config.enabled !== true || fs.existsSync(this.pausePath);
+      if(manuallyPaused){await this.stop('paused');return;}
+      const policy=this.config.powerPolicy?.enabled ? audioPower(this.home) : {paused:false};
+      const quiet=inQuietHours(this.config,this.now());
+      this.processingPaused=policy.paused || quiet;
+      if(this.processingPaused){
+        const reason=quiet?'scheduled-paused':'power-paused';
+        try {await this.stopRecorder(reason);}
+        finally {await this.transcriber?.stop();this.transcriber=null;}
+        this.write({status:reason,powerReason:policy.reason,transcriptionStatus:'stopped'});return;
       }
       fs.mkdirSync(this.config.outputDir, {recursive:true});
       const bytes = freeSpace(this.config.outputDir);
@@ -270,17 +330,20 @@ export class AmbientAudio {
   async stop(status='stopped') {
     if (this.closed) return;
     if(this.stopping)return this.stopPromise;
-    this.stopping=true;clearInterval(this.timer);
+    this.stopRequested=status;this.stopping=true;
     this.stopPromise=(async()=>{
-      try {await this.stopRecorder(status);}
-      finally {
-       try {await this.transcriber?.stop();}
-       finally {
+      try {
+        try {await this.stopRecorder(status);}
+        finally {await this.transcriber?.stop();}
         this.transcriber=null;
         // The runner exits only after model unloading and recorder shutdown.
-        this.closed=true;
+        this.closed=true;clearInterval(this.timer);
         this.write({status,recorderPid:null,transcriptionStatus:'stopped'});
-       }
+      } catch(error) {
+        // Keep ownership and the existing tick timer until cleanup succeeds.
+        // stopRequested blocks capture and queued ASR while ticks retry Stop.
+        this.stopping=false;this.stopPromise=null;
+        throw error;
       }
     })();
     return this.stopPromise;
