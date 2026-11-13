@@ -115,6 +115,7 @@ export class AmbientAudio {
     const candidates=recent ? [recent,...pending.slice(0,-1)] : pending;
     let attempts=0;
     for(const file of candidates) {
+      if(this.closed || this.stopping)break;
       if(attempts>=4)break;
       if(this.config.transcription?.enabled) {
         const before=fs.statSync(file);
@@ -141,7 +142,7 @@ export class AmbientAudio {
             transcriptionWarning:this.transcriptionFailures.size ? '部分片段失败暂存，后续片段继续转写' : '',
             pendingAudioFiles:pending.filter(p=>fs.existsSync(p)).length});
         } catch(error) {
-          if(this.closed)return;
+          if(this.closed || this.stopping)return;
           const count=unchanged ? (Number(previous.attempts)||0)+1 : 1;
           this.transcriptionFailures.set(file,{size:before.size,mtimeMs:before.mtimeMs,attempts:count,
             retryAt:Date.now()+Math.min(3600000,60000*2**Math.min(count-1,6)),error:String(error.message).slice(0,1000)});
@@ -218,7 +219,7 @@ export class AmbientAudio {
   async stopRecorder(reason) {
     if (!this.child) return;
     this.stoppingReason = reason;
-    this.write({status:reason});
+    try{this.write({status:reason});}catch{} // still close the device if the status disk is unavailable
     const child = this.child;
     child.stdin.write('q\n');
     await new Promise(resolve => {
@@ -229,14 +230,16 @@ export class AmbientAudio {
     if(!this.config.transcription?.enabled)await this.finalizeFiles();
   }
   async tick() {
-    if (this.closed || this.busy) return;
+    if (this.closed || this.stopping || this.busy) return;
     this.busy = true;
     try {
       if (!this.ownerAlive()) { await this.stop(); return; }
       this.config = JSON.parse(fs.readFileSync(this.configPath,'utf8'));
       if (!this.orphanChecked) {this.recoverOrphan(); this.orphanChecked=true;}
       const paused = this.config.enabled !== true || fs.existsSync(this.pausePath);
-      if (paused) { await this.stopRecorder('paused'); this.write({status:'paused'}); return; }
+      if (paused) {
+        await this.stop('paused');return;
+      }
       fs.mkdirSync(this.config.outputDir, {recursive:true});
       const bytes = freeSpace(this.config.outputDir);
       if (bytes < (Number(this.config.minFreeBytes) || 10*1024**3)) {
@@ -264,10 +267,22 @@ export class AmbientAudio {
     } finally {this.busy = false;}
   }
   start() { this.tick(); this.timer = setInterval(()=>this.tick(), 3000); }
-  async stop() {
+  async stop(status='stopped') {
     if (this.closed) return;
-    this.closed = true; clearInterval(this.timer);
-    this.transcriber?.stop();
-    await this.stopRecorder('stopped'); this.write({status:'stopped', recorderPid:null});
+    if(this.stopping)return this.stopPromise;
+    this.stopping=true;clearInterval(this.timer);
+    this.stopPromise=(async()=>{
+      try {await this.stopRecorder(status);}
+      finally {
+       try {await this.transcriber?.stop();}
+       finally {
+        this.transcriber=null;
+        // The runner exits only after model unloading and recorder shutdown.
+        this.closed=true;
+        this.write({status,recorderPid:null,transcriptionStatus:'stopped'});
+       }
+      }
+    })();
+    return this.stopPromise;
   }
 }

@@ -21,7 +21,9 @@ test('paused configuration prevents launching and leaves recordings intact',asyn
     atomicJson(path.join(home,'ambient-audio.config.json'),{enabled:true,outputDir:out});
     fs.writeFileSync(path.join(home,'state','ambient-audio.paused'),'pause');
     const audio=new AmbientAudio(home); audio.launch=()=>assert.fail('paused must not launch');
+    let released=false;audio.transcriber={stop:()=>{released=true;}};
     await audio.tick(); assert.equal(audio.state.status,'paused');
+    assert.equal(released,true);assert.equal(audio.transcriber,null);assert.equal(audio.closed,true);
     assert.equal(fs.readFileSync(path.join(out,'keep.flac'),'utf8'),'original');
     await audio.stop();
   } finally {fs.rmSync(home,{recursive:true,force:true});}

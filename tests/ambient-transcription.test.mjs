@@ -126,3 +126,19 @@ test('backfill gives recent closed audio a turn without starving older audio or 
  await audio.finalizeFiles(files[11]);assert.equal(calls[4],files[3]);assert.ok(fs.existsSync(files[11]));
  }finally{fs.rmSync(f.home,{recursive:true,force:true});}
 });
+
+test('stop blocks every queued candidate and waits for model unloading before exit',async()=>{
+ const f=fixture();try{
+  const next=path.join(path.dirname(f.input),'12-35-56-next.capture.wav');fs.writeFileSync(next,'audio');
+  const audio=new AmbientAudio(f.home);audio.config=f.config;let cancel,finishUnload,calls=0;
+  audio.transcriber={transcribe:()=>{calls++;return new Promise((resolve,reject)=>{cancel=reject;});},
+   stop:()=>{cancel(new Error('cancelled'));return new Promise(resolve=>{finishUnload=resolve;});}};
+  const finalizing=audio.finalizeFiles();const stopping=audio.stop('paused');
+  await finalizing;
+  assert.equal(calls,1,'cancelled ASR must not start the next queued file');
+  assert.equal(audio.closed,false,'runner must wait for actual model cleanup');
+  assert.ok(fs.existsSync(f.input));assert.ok(fs.existsSync(next));
+  finishUnload();await stopping;
+  assert.equal(audio.closed,true);assert.equal(audio.transcriber,null);assert.equal(audio.state.status,'paused');
+ }finally{fs.rmSync(f.home,{recursive:true,force:true});}
+});

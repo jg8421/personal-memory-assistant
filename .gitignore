@@ -54,6 +54,11 @@ asr-context.json.*
 *.pcm
 *.srt
 *.vtt
+*.gguf
+*.onnx
+*.safetensors
+**/summaries/
+**/摘要/
 *.before-*
 *.previous-*
 **/skillmemory/

@@ -1,5 +1,6 @@
 {
   "enabled": false,
+  "startPaused": true,
   "nodePath": "node.exe",
   "ffmpegPath": "ffmpeg.exe",
   "device": "REPLACE_WITH_MICROPHONE_NAME",

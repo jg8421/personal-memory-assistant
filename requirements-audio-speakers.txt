@@ -1,0 +1,2 @@
+# Add to the isolated Qwen ASR environment; ONNX CPU speaker turns are small.
+sherpa-onnx==1.12.40

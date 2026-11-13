@@ -6,7 +6,7 @@ Android + Windows + MCP 跨设备个人上下文记忆助手。**v0.4.0** 支持
 
 ## 运行与安装
 
-Windows 可选的连续环境录音见 [环境录音说明](docs/ambient-audio.md)：托盘暂停/恢复、本机 FLAC 分段、异常重连和空间保护。需要在本机单独配置启用；不上传录音、不启动转写。
+Windows [按需环境录音](docs/ambient-audio.md)默认随托盘启动时关闭，右键“开始录音”才运行；可选[本地 Qwen GPU 转写、说话人区分及 GPU 摘要](docs/local-speakers-summary.md)，结果可保存到自己的 OneDrive，停止后释放音频模型。通用源码不包含个人录音、文字、词表或真实配置。
 
 需要 Node.js 22.15+、pnpm；Android 构建需要 JDK 17+ 和 Android SDK 35/build-tools 35.0.0。
 

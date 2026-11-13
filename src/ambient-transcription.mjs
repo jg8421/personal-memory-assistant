@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
+import {AmbientSummary} from './ambient-summary.mjs';
 
 function atomicText(file, text) {
   if(fs.existsSync(file) && fs.readFileSync(file,'utf8')===text) return;
@@ -43,7 +44,8 @@ export function rebuildDailyTranscript(options, day) {
   const lines=[`${day} 环境语音转写`,'本地自动识别，可能有错字、漏字；不代表人工确认。',''];
   for(const item of speech) {
     lines.push(`[${item.startedAt}] (${Math.round(item.durationSeconds)}秒)`);
-    for(const s of item.segments)lines.push(`  +${s.start.toFixed(1)}s–${s.end.toFixed(1)}s  ${s.text}`);
+    if(item.speakerScope)lines.push(`  说话人编号范围：${item.speakerScope}（自动区分，可能误分；跨范围不可对应）`);
+    for(const s of item.segments)lines.push(`  +${s.start.toFixed(1)}s–${s.end.toFixed(1)}s  ${s.speaker?`[${s.speaker}${s.speakerUncertain?' 待确认':''}] `:''}${s.text}`);
     lines.push('');
   }
   atomicText(daily,lines.join('\n'));
@@ -68,6 +70,7 @@ export function saveTranscript(input, result, options) {
   const receipt=path.join(options.outputDir,day,`${name}.json`);
   const record={version:1,date:day,startedAt:name.slice(0,8).replaceAll('-',':'),
     durationSeconds:result.duration,language:result.language || 'zh',
+    ...(result.speakerScope?{speakerScope:result.speakerScope}:{}),
     segments,recognizedSpeech:true};
   atomicText(receipt,JSON.stringify(record,null,2)+'\n');
   const daily=rebuildDailyTranscript(options,day);
@@ -78,6 +81,7 @@ export class AmbientTranscription {
   constructor(home, options) {
     this.home=home;this.options={...options,silenceReceiptDir:path.join(home,'state','ambient-silence')};
     this.child=null;this.pending=null;this.buffer='';
+    this.summary=options.summary?.enabled ? new AmbientSummary(home,this.options) : null;
   }
   start() {
     if(this.child) return;
@@ -88,7 +92,7 @@ export class AmbientTranscription {
     child.stdout.setEncoding('utf8');
     child.stdout.on('data',text=>{
       this.buffer+=text;
-      if(this.buffer.length>2*1024*1024) {this.fail(new Error('转写输出超限'));child.kill();return;}
+      if(this.buffer.length>2*1024*1024) {this.fail(new Error('转写输出超限'));this.terminate();return;}
       let pos;
       while((pos=this.buffer.indexOf('\n'))>=0) {
         const line=this.buffer.slice(0,pos);this.buffer=this.buffer.slice(pos+1);
@@ -109,11 +113,37 @@ export class AmbientTranscription {
     this.start();
     const result=await new Promise((resolve,reject)=>{
       const id=crypto.randomUUID();
-      const timeout=setTimeout(()=>{this.fail(new Error('本地转写超时，音频保留重试'));this.child?.kill();},900000);
+      const timeout=setTimeout(()=>{this.fail(new Error('本地转写超时，音频保留重试'));this.terminate();},900000);
       this.pending={id,timeout,resolve,reject};
       this.child.stdin.write(JSON.stringify({id,path:input})+'\n');
     });
-    return saveTranscript(input,result,this.options);
+    const saved=saveTranscript(input,result,this.options);
+    if(!saved.skipped)this.summary?.schedule(saved.receipt);
+    return saved;
   }
-  stop() {this.fail(new Error('转写暂停，音频保留'));this.child?.kill();this.child=null;}
+  terminate() {
+    // Snapshot before stopping the venv wrapper; its interpreter may otherwise
+    // become an orphan while CUDA is loading. Verify each PID again, leaf first.
+    if(this.child && process.platform==='win32') {
+      const script=`$ErrorActionPreference='Stop';
+$all=@(Get-CimInstance Win32_Process);$root=$all|Where-Object {$_.ProcessId -eq [int]$env:PM_ASR_PID};
+if($root -and $root.CommandLine -and $root.CommandLine.Contains($env:PM_ASR_SCRIPT)) {
+ $tree=@($root);$front=@($root.ProcessId);
+ while($front.Count) {$next=@($all|Where-Object {$_.ParentProcessId -in $front});$tree+= $next;$front=@($next|ForEach-Object {$_.ProcessId})}
+ [array]::Reverse($tree);
+ foreach($item in $tree) {$now=Get-CimInstance Win32_Process -Filter ('ProcessId='+$item.ProcessId);
+  if($now -and $now.CreationDate -eq $item.CreationDate -and $now.CommandLine -eq $item.CommandLine) {Stop-Process -Id $now.ProcessId -Force -ErrorAction SilentlyContinue}}
+}`;
+      spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',script],{
+        windowsHide:true,stdio:'ignore',timeout:15000,
+        env:{...process.env,PM_ASR_PID:String(this.child.pid),PM_ASR_SCRIPT:path.join(this.home,'scripts','transcribe-ambient.py')}});
+      this.child.kill();
+    } else this.child?.kill();
+    this.child=null;
+  }
+  async stop() {
+    this.fail(new Error('转写暂停，音频保留'));let unloading;
+    try{unloading=this.summary?.stop();}finally{this.terminate();}
+    await unloading;
+  }
 }

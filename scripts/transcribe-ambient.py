@@ -89,7 +89,8 @@ class Transcriber:
         if qwen:
             options.update(context_file=self.settings.get('contextFile'), context=self.settings.get('context', ''),
                            merge_gap_seconds=self.settings.get('mergeGapSeconds', 1.0),
-                           max_speech_seconds=self.settings.get('maxSpeechSeconds', 30.0))
+                           max_speech_seconds=self.settings.get('maxSpeechSeconds', 30.0),
+                           diarization=self.settings.get('diarization'))
         model = self.factory(self.settings['modelPath'], **options)
         self.model, self.device, self.compute = model, device, compute
 
@@ -120,10 +121,13 @@ class Transcriber:
             vad_filter=True, vad_parameters={'min_silence_duration_ms': 500},
             no_speech_threshold=0.6, log_prob_threshold=-1.0,
             compression_ratio_threshold=2.4, word_timestamps=False)
-        result = [{'start': round(s.start, 3), 'end': round(s.end, 3), 'text': s.text.strip()}
+        result = [{'start': round(s.start, 3), 'end': round(s.end, 3), 'text': s.text.strip(),
+                   **({'speaker': s.speaker, 'speakerUncertain': s.speakerUncertain}
+                      if getattr(s, 'speaker', None) else {})}
                   for s in segments if s.text.strip()]
         return {'ok': True, 'duration': info.duration, 'language': info.language,
-                'segments': result, 'device': self.device, 'computeType': self.compute}
+                'segments': result, 'device': self.device, 'computeType': self.compute,
+                'speakerScope': getattr(info, 'speakerScope', None)}
 
     def transcribe(self, audio):
         if self.preferred != 'cpu' and self.device == 'cpu' and self.clock() >= self.next_gpu_attempt:

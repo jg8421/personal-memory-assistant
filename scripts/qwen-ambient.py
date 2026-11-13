@@ -25,7 +25,8 @@ def merge_speech_spans(spans, sample_rate=16000, max_gap_seconds=1.0, max_durati
 class QwenAmbientModel:
     def __init__(self, model_path, device, compute_type, cpu_threads=2,
                  num_workers=1, local_files_only=True, max_new_tokens=1024,
-                 context_file=None, context='', merge_gap_seconds=1.0, max_speech_seconds=30.0):
+                 context_file=None, context='', merge_gap_seconds=1.0, max_speech_seconds=30.0,
+                 diarization=None):
         import torch
         from qwen_asr import Qwen3ASRModel
         if not local_files_only:
@@ -37,6 +38,13 @@ class QwenAmbientModel:
         self.context = context
         self.merge_gap_seconds = max(0, min(2, float(merge_gap_seconds)))
         self.max_speech_seconds = max(5, min(60, float(max_speech_seconds)))
+        self.diarizer = None
+        if diarization and diarization.get('enabled'):
+            import importlib.util
+            spec = importlib.util.spec_from_file_location('speaker_ambient', Path(__file__).with_name('speaker-ambient.py'))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.diarizer = module.LocalDiarizer(diarization)
         self.recognition_context()
         if device == 'cuda' and not torch.cuda.is_available():
             raise RuntimeError('CUDA is not available in the Qwen Python runtime')
@@ -90,19 +98,31 @@ class QwenAmbientModel:
         samples = np.asarray(audio, dtype=np.float32) if isinstance(audio, np.ndarray) else decode_audio(audio)
         duration = len(samples) / 16000
         spans = get_speech_timestamps(samples, VadOptions(min_silence_duration_ms=500))
-        spans = merge_speech_spans(spans,
-            max_gap_seconds=getattr(self, 'merge_gap_seconds', 1.0),
-            max_duration_seconds=getattr(self, 'max_speech_seconds', 30.0))
         if not spans:
             return [], SimpleNamespace(duration=duration, language=language or 'zh')
+        scope = None
+        if getattr(self, 'diarizer', None):
+            session = Path(audio).stem.rsplit('-', 1)[-1] if isinstance(audio, (str, Path)) else 'test'
+            turns, scope = self.diarizer.turns(samples, spans, session)
+            spans = [dict(start=round(t['start']*16000), end=round(t['end']*16000),
+                          speaker=t['speaker'], speakerUncertain=t['uncertain']) for t in turns]
+        else:
+            spans = merge_speech_spans(spans,
+                max_gap_seconds=getattr(self, 'merge_gap_seconds', 1.0),
+                max_duration_seconds=getattr(self, 'max_speech_seconds', 30.0))
         aliases = {'zh': 'Chinese', 'en': 'English', 'yue': 'Cantonese', 'ja': 'Japanese'}
         forced_language = aliases.get(language, language) if language else None
+        context = self.recognition_context()
+        # Very short utterances must not copy an extensive spelling prompt.
+        contexts = [context if span['end']-span['start']>=16000 else '' for span in spans]
         results = self.model.transcribe(
             audio=[(samples[span['start']:span['end']], 16000) for span in spans],
-            context=self.recognition_context(), language=forced_language, return_time_stamps=False)
+            context=context if all(c==context for c in contexts) else contexts,
+            language=forced_language, return_time_stamps=False)
         if len(results) != len(spans):
             raise RuntimeError('Qwen returned an incomplete audio batch')
         segments = [SimpleNamespace(start=span['start']/16000, end=span['end']/16000,
-                                    text=result.text.strip())
+                                    text=result.text.strip(), speaker=span.get('speaker'),
+                                    speakerUncertain=span.get('speakerUncertain', False))
                     for span, result in zip(spans, results) if result.text.strip()]
-        return segments, SimpleNamespace(duration=duration, language=language or 'zh')
+        return segments, SimpleNamespace(duration=duration, language=language or 'zh', speakerScope=scope)

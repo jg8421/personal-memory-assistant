@@ -75,6 +75,15 @@ $script:lastAudioStart = [DateTime]::MinValue
 $script:audioTitle = ''
 $script:audioWasProblem = $false
 
+# Every tray/login starts idle, including after a reboot during recording.
+if (Test-Path -LiteralPath $audioConfigPath) {
+    $startupAudioConfig = Get-Content -LiteralPath $audioConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($startupAudioConfig.startPaused -ne $false) {
+        [IO.Directory]::CreateDirectory((Join-Path $InstallRoot 'state')) | Out-Null
+        [IO.File]::WriteAllText($audioPausePath, (Get-Date).ToString('o'))
+    }
+}
+
 function Update-AmbientAudioStatus {
     if (-not (Test-Path -LiteralPath $audioConfigPath)) {
         $audioStatusItem.Text = '环境录音：未启用'
@@ -86,14 +95,14 @@ function Update-AmbientAudioStatus {
         $script:audioFolder = if($audioConfig.transcription.enabled) { $audioConfig.transcription.outputDir } else { $audioConfig.outputDir }
         $audioOpenItem.Text = if($audioConfig.transcription.enabled) { '打开环境转写文件夹' } else { '打开环境录音文件夹' }
         $paused = (Test-Path -LiteralPath $audioPausePath) -or -not $audioConfig.enabled
-        $audioToggleItem.Text = if ($paused) { '恢复环境录音' } else { '暂停环境录音' }
+        $audioToggleItem.Text = if ($paused) { '开始录音' } else { '停止录音并释放模型' }
         $audioToggleItem.Enabled = [bool]$audioConfig.enabled
         $audio = $null
         if (Test-Path -LiteralPath $audioStatePath) {
             try { $audio = Get-Content -LiteralPath $audioStatePath -Raw -Encoding UTF8 | ConvertFrom-Json } catch {}
         }
         $alive = $false
-        if ($audio.supervisorPid) {
+        if (-not $paused -and $audio.supervisorPid) {
             $worker = Get-CimInstance Win32_Process -Filter "ProcessId=$($audio.supervisorPid)" -ErrorAction SilentlyContinue
             $alive = $worker -and $worker.CommandLine -and $worker.CommandLine.Contains($audioRunner)
         }
@@ -101,7 +110,7 @@ function Update-AmbientAudioStatus {
             Stop-Process -Id $worker.ProcessId -Force
             $alive = $false
         }
-        if (-not $alive -and ((Get-Date) - $script:lastAudioStart).TotalSeconds -ge 10) {
+        if (-not $paused -and -not $alive -and ((Get-Date) - $script:lastAudioStart).TotalSeconds -ge 10) {
             $script:lastAudioStart = Get-Date
             $nodePath = if ($audioConfig.nodePath) { $audioConfig.nodePath } else { (Get-Command node.exe).Source }
             Start-Process -FilePath $nodePath -ArgumentList @("`"$audioRunner`"", "`"$InstallRoot`"", "$PID") -WindowStyle Hidden

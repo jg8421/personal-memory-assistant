@@ -1,6 +1,8 @@
-# Windows 连续环境录音
+# Windows 按需环境录音
 
-此功能由 Personal Memory 托盘单独管理，不依赖记忆导入、转写或云端服务。需要 Windows、Node.js 和包含 DirectShow 的 FFmpeg。通用安装默认不启用；仅在本机明确配置后录音。
+当前默认：托盘随登录启动，录音关闭；必须右键点“开始录音”才采集和加载模型。“停止录音并释放模型”会停止音频、转写与摘要任务；下次重启仍关闭。配置 `enabled: true` 只代表功能可用。新增本地说话人区分、GPU 摘要、部署与输出说明见 [本地说话人与摘要](local-speakers-summary.md)。下文保留基础采集与可选转写的配置说明。
+
+此功能由 Personal Memory 托盘单独管理，不依赖记忆导入或云端服务。需要 Windows、Node.js 和包含 DirectShow 的 FFmpeg。通用安装默认不启用；本机配置后仍需手动开始录音。
 
 在安装目录创建 `ambient-audio.config.json`，指定 `enabled: true`、`nodePath`、`ffmpegPath`、`device`（FFmpeg DirectShow 麦克风名称）、`outputDir`、`segmentSeconds: 600`、`minFreeBytes: 10737418240`，然后重开托盘。
 

@@ -1,5 +1,7 @@
 # Windows / Redmi Qwen3-ASR部署
 
+当前按需启动、说话人区分与 GPU 摘要配置见 [新增部署指南](local-speakers-summary.md)。默认开机只启动托盘，不采集、不加载音频模型；GPU 不可用时本机选择保留待处理片段，不自动转 CPU。以下为基础 ASR 部署步骤，目标设备需独立验收。
+
 1. 先核对目标机麦克风、显卡、内存、OneDrive实际根路径和现有采集/暂停规则。若没有兼容NVIDIA GPU，不能照抄CUDA配置；CPU推理需额外验证处理速度是否赶得上录音。
 2. 通过国内ModelScope直连下载 `Qwen/Qwen3-ASR-1.7B` 到本机模型目录，或从自己的OneDrive完整同步模型包。模型包含两个safetensors分片、索引、配置和分词器，约4.7GB。用SHA256清单检查全部文件，不用目录存在或小文件到达代替完整模型到达。
 3. 用独立Python 3.11环境安装 `requirements-audio-qwen.txt`。PyPI国内镜像可用于一般依赖；CUDA版PyTorch可以从上海交大PyTorch wheels镜像取得。按目标Python版本/架构选择构建，验证镜像提供的SHA256，不能把CPU版PyTorch误当GPU版。下载时只在当前进程设置 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 为空及 `NO_PROXY=*`，不用VPN下载模型或依赖。
