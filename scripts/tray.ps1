@@ -41,9 +41,9 @@ $statusItem.Enabled = $false
 $openMemoryItem = [System.Windows.Forms.ToolStripMenuItem]::new('Open OneDrive Memory')
 $openSummaryItem = [System.Windows.Forms.ToolStripMenuItem]::new('Open MEMORY.md')
 $refreshItem = [System.Windows.Forms.ToolStripMenuItem]::new('Refresh status')
-$pauseItem = [System.Windows.Forms.ToolStripMenuItem]::new('Pause Memory service')
-$resumeItem = [System.Windows.Forms.ToolStripMenuItem]::new('Resume Memory service')
-$restartItem = [System.Windows.Forms.ToolStripMenuItem]::new('Restart Memory service')
+$pauseItem = [System.Windows.Forms.ToolStripMenuItem]::new('停止记录电脑操作')
+$resumeItem = [System.Windows.Forms.ToolStripMenuItem]::new('开始记录电脑操作')
+$restartItem = [System.Windows.Forms.ToolStripMenuItem]::new('重新启动电脑操作记录')
 $exitItem = [System.Windows.Forms.ToolStripMenuItem]::new('Exit tray')
 $audioStatusItem = [System.Windows.Forms.ToolStripMenuItem]::new('环境录音：检查中')
 $audioStatusItem.Enabled = $false
@@ -76,6 +76,7 @@ $script:audioTitle = ''
 $script:audioWasProblem = $false
 
 # Every tray/login starts idle, including after a reboot during recording.
+& $stopService -InstallRoot $InstallRoot
 if (Test-Path -LiteralPath $audioConfigPath) {
     $startupAudioConfig = Get-Content -LiteralPath $audioConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($startupAudioConfig.startPaused -ne $false) {
@@ -95,6 +96,7 @@ function Update-AmbientAudioStatus {
         $script:audioFolder = if($audioConfig.transcription.enabled) { $audioConfig.transcription.outputDir } else { $audioConfig.outputDir }
         $audioOpenItem.Text = if($audioConfig.transcription.enabled) { '打开环境转写文件夹' } else { '打开环境录音文件夹' }
         $paused = (Test-Path -LiteralPath $audioPausePath) -or -not $audioConfig.enabled
+        if ($audioTimer) { $audioTimer.Interval = if ($paused) { 20000 } else { 3000 } }
         $audioToggleItem.Text = if ($paused) { '开始录音' } else { '停止录音并释放模型' }
         $audioToggleItem.Enabled = [bool]$audioConfig.enabled
         $audio = $null
@@ -172,22 +174,31 @@ function Update-MemoryStatus {
     $paused = Test-Path -LiteralPath $pausePath
     $pauseItem.Enabled = -not $paused
     $resumeItem.Enabled = $paused
+    $restartItem.Enabled = -not $paused
     try {
         $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
         $script:dataRoot = [System.IO.Path]::GetFullPath($config.dataRoot)
         $script:memoryFile = Join-Path $script:dataRoot 'memory\MEMORY.md'
+        $openMemoryItem.Enabled = Test-Path -LiteralPath $script:dataRoot
+        $openSummaryItem.Enabled = Test-Path -LiteralPath $script:memoryFile
+        if ($paused) {
+            $statusItem.Text = '电脑操作记录：已暂停'
+            $notifyIcon.Text = 'Personal Memory | 已暂停'
+            $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
+            return
+        }
         $headers = @{ Authorization = "Bearer $($config.token)" }
         $apiHost = if ($config.localApiHost) { $config.localApiHost } else { '127.0.0.1' }
         $stats = Invoke-RestMethod -Uri "http://${apiHost}:$($config.port)/api/stats" -Headers $headers -TimeoutSec 3
         $oneDriveRunning = [bool](Get-Process OneDrive -ErrorAction SilentlyContinue)
         $syncText = if ($oneDriveRunning) { 'OneDrive running' } else { 'OneDrive offline' }
-        $statusItem.Text = "Online | $($stats.active) entries | $syncText"
+        $statusItem.Text = "电脑操作记录中 | $($stats.active) 条 | $syncText"
         $notifyIcon.Text = "Memory | $($stats.active) | $syncText"
         $notifyIcon.Icon = [System.Drawing.SystemIcons]::Information
         $openMemoryItem.Enabled = Test-Path -LiteralPath $script:dataRoot
         $openSummaryItem.Enabled = Test-Path -LiteralPath $script:memoryFile
     } catch {
-        $statusItem.Text = if ($paused) { 'Memory service paused' } else { 'Memory service offline - retrying automatically' }
+        $statusItem.Text = if ($paused) { '电脑操作记录：已暂停' } else { '电脑操作记录：正在重连' }
         $notifyIcon.Text = if ($paused) { 'Personal Memory | paused' } else { 'Personal Memory | reconnecting' }
         $notifyIcon.Icon = [System.Drawing.SystemIcons]::Error
         $openMemoryItem.Enabled = [bool]($script:dataRoot -and (Test-Path -LiteralPath $script:dataRoot))
@@ -227,6 +238,7 @@ $restartItem.Add_Click({
     $script:restartTimer.Start()
 })
 $exitItem.Add_Click({
+    & $stopService -InstallRoot $InstallRoot
     $notifyIcon.Visible = $false
     $notifyIcon.Dispose()
     [System.Windows.Forms.Application]::Exit()
@@ -249,7 +261,7 @@ $script:restartTimer.Add_Tick({
 })
 Update-MemoryStatus
 $audioTimer = [System.Windows.Forms.Timer]::new()
-$audioTimer.Interval = 3000
+$audioTimer.Interval = 20000
 $audioTimer.Add_Tick({ Update-AmbientAudioStatus })
 $audioTimer.Start()
 Update-AmbientAudioStatus

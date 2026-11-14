@@ -1,7 +1,8 @@
 param(
     [string]$SourceRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$InstallRoot = "$env:LOCALAPPDATA\PersonalMemory",
-    [switch]$SkipScheduledTask
+    [switch]$SkipScheduledTask,
+    [switch]$StartNow
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,12 +42,11 @@ $serviceScript = Join-Path $InstallRoot 'scripts\start-service.ps1'
 $startupRegistered = $false
 
 if (-not $SkipScheduledTask) {
-    # Retain the old switch name for command-line compatibility; startup now uses HKCU Run.
+    # The tray is the only login entry. Recording requires an explicit start.
     $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     if (-not (Test-Path -LiteralPath $runKey)) { New-Item -Path $runKey | Out-Null }
-    $launcher = Join-Path $InstallRoot 'scripts\launch-service.vbs'
-    $wscript = Join-Path $env:SystemRoot 'System32\wscript.exe'
-    New-ItemProperty -Path $runKey -Name 'PersonalMemoryService' -Value "`"$wscript`" `"$launcher`"" -PropertyType String -Force | Out-Null
+    Remove-ItemProperty -LiteralPath $runKey -Name 'PersonalMemoryService' -ErrorAction SilentlyContinue
+    Remove-ItemProperty -LiteralPath $runKey -Name 'PersonalMemoryAndroidKeeper' -ErrorAction SilentlyContinue
     $startupRegistered = $true
 }
 
@@ -54,19 +54,24 @@ $configPath = Join-Path $InstallRoot 'config.json'
 $config = if (Test-Path -LiteralPath $configPath) { Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json } else { $null }
 $servicePort = if ($config.port) { $config.port } else { 18765 }
 $apiHost = if ($config.localApiHost) { $config.localApiHost } else { '127.0.0.1' }
-& $serviceScript -InstallRoot $InstallRoot
-$deadline = (Get-Date).AddSeconds(15)
-do {
-    Start-Sleep -Milliseconds 400
-    try {
-        $health = Invoke-RestMethod -Uri "http://${apiHost}:$servicePort/health" -TimeoutSec 2
-    } catch {
-        $health = $null
-    }
-} until ($health -or (Get-Date) -gt $deadline)
-if (-not $health) { throw "Personal Memory service did not become healthy on port $servicePort." }
-$config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
-$stats = Invoke-RestMethod -Uri "http://${apiHost}:$servicePort/api/stats" -Headers @{ Authorization = "Bearer $($config.token)" } -TimeoutSec 3
+& (Join-Path $InstallRoot 'scripts\stop-service.ps1') -InstallRoot $InstallRoot
+$health = $null
+$stats = $null
+if ($StartNow) {
+    & $serviceScript -InstallRoot $InstallRoot
+    $deadline = (Get-Date).AddSeconds(15)
+    do {
+        Start-Sleep -Milliseconds 400
+        try {
+            $health = Invoke-RestMethod -Uri "http://${apiHost}:$servicePort/health" -TimeoutSec 2
+        } catch {
+            $health = $null
+        }
+    } until ($health -or (Get-Date) -gt $deadline)
+    if (-not $health) { throw "Personal Memory service did not become healthy on port $servicePort." }
+    $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+    $stats = Invoke-RestMethod -Uri "http://${apiHost}:$servicePort/api/stats" -Headers @{ Authorization = "Bearer $($config.token)" } -TimeoutSec 3
+}
 if ($startupRegistered) {
     $legacyTask = Get-ScheduledTask -TaskName 'Personal Memory Service' -ErrorAction SilentlyContinue
     if ($legacyTask) {
@@ -78,8 +83,9 @@ if ($startupRegistered) {
 [pscustomobject]@{
     Installed = $true
     InstallRoot = $InstallRoot
-    Health = $health.ok
-    Startup = if ($startupRegistered) { 'HKCU Run (hidden VBS)' } else { 'Not changed' }
+    Health = if ($health) { $health.ok } else { $null }
+    Paused = -not $StartNow
+    Startup = if ($startupRegistered) { 'Manual recording; tray only at login' } else { 'Not changed' }
     EventCount = $stats.active
     ConfigPath = (Join-Path $InstallRoot 'config.json')
     TokenPrinted = $false

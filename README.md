@@ -67,11 +67,11 @@ The selected folder is an organization's OneDrive location, so captured content 
 
 ## Windows service and tray
 
-The per-user service and tray start from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` through hidden VBS launchers, without a console window. Installation migrates obsolete service/tray scheduled tasks.
+Only the tray starts at login from `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. Every tray/login starts with both PC activity recording and ambient audio paused. Installation removes the old service and Android keeper login entries and migrates obsolete service/tray tasks. Existing records are retained.
 
-Right-click the notification-area icon for counts/status, the data folder or `MEMORY.md`, pause, resume, restart, and exit. If Windows hides it, expand the taskbar overflow area.
+Right-click the icon and choose **开始记录电脑操作** to start the PC service, or **开始录音** to start audio independently. **停止记录电脑操作** ends the service, desktop capture and any installed Android receiver keeper; **停止录音并释放模型** releases audio/model workers. The idle tray retains a small memory footprint. If Windows hides it, expand the taskbar overflow area.
 
-While running, the tray checks every 20 seconds and attempts to restart an unexpectedly unavailable service at most once per minute. Explicit Pause writes `state/service.paused`, which automatic starts respect across login/restarts. Resume or an explicit start clears it. Pausing the PC service stops phone ingestion and PC importers; it does not pause Android capture or OneDrive itself. Exit tray leaves the service running but removes the restart watchdog until the tray starts again.
+After an explicit start, the tray can recover an unexpectedly unavailable service at most once per minute during that Windows boot. Automatic launchers require a current-boot manual session marker and no pause marker; a missing pause file alone does not start recording. Stopping or restarting the tray ends that manual session. Pausing the PC service also stops its phone receiver and PC importers; Android capture and OneDrive itself have their own controls. Installation stays paused unless explicitly passed `-StartNow`.
 
 Installation repair on 2026-09-30: an earlier installer used `New-Item -Force` on the parent Run registry key, and the newly created Memory service startup value was confirmed to have been overwritten. That value was restored and the installer now only creates the parent key if absent. There is no evidence confirming deletion of other startup values; without a complete pre-install snapshot, their historical state could not be verified.
 
